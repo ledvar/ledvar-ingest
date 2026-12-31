@@ -1,0 +1,142 @@
+// Copyright 2026 Maykon Luiz Matos Araújo
+// SPDX-License-Identifier: Apache-2.0
+//
+// Canonical source: https://github.com/ledvar/ledvar-ingest
+//
+// This file is meant to be COPIED: an implementation in any language generates
+// from it directly, and once copied it carries no other trace of where it came
+// from — hence the two lines above. Do not rename the package, the service or
+// the rpc: together they compose /ledvar.ingest.v1.Ingest/Submit, the route
+// deployed peers already speak.
+
+syntax = "proto3";
+
+// The collector→gateway ingest contract. This is TRANSPORT, not protocol: the
+// Ledvar SPEC is encoding-agnostic, and its §3 "Scope" puts "the wire transport"
+// and "the serialization format used for transport or storage" out of scope —
+// which is why this file lives in the ecosystem and not in the SPEC.
+// https://github.com/ledvar/ledvar/blob/main/SPEC.md
+//
+// It evolves additively — a new field takes a new tag, a tag is never reused or
+// repurposed.
+package ledvar.ingest.v1;
+
+// Push-only ingestion. The collector is the client; the gateway serves.
+// mTLS is the default: the peer certificate's DNS SAN binds to
+// the origin, which the gateway checks against the origin carried INSIDE the
+// snapshot. The Common Name is never consulted (RFC 9525 no longer accepts it
+// as an identity). Authentication is transport — never a field in these messages.
+service Ingest {
+  // One source's COMPLETE snapshot per call. Unary, with a synchronous ack.
+  //
+  // A CLIENT MAY KEEP SNAPSHOTS AND SEND THEM LATER. This contract allows it and
+  // does not require it: keeping them is the caller's decision. A replay is a
+  // sequence of these calls — one at a time, each acked before the next of the
+  // same source — so the timeline never records out of order.
+  //
+  // WHEN THE OUTCOME IS UNKNOWN. A lost ack — deadline, dropped connection,
+  // UNAVAILABLE — leaves the client unable to tell whether the fact landed. This
+  // contract does not prescribe what to do about it; it guarantees the property
+  // that makes either answer safe: RESUBMISSION IS IDEMPOTENT. Storage keys
+  // write-on-change on the record_hash, so resending the same bytes appends
+  // nothing and answers OUTCOME_DUPLICATE. That holds while the call is still the
+  // source's LAST record — which is what the one-at-a-time rule above buys — so
+  // sending the source's next snapshot before retrying the ambiguous one forfeits
+  // it and writes the older fact after the newer.
+  //
+  // A polling client may therefore also do nothing: its next cycle carries the
+  // current state, whose record_hash is unchanged if the fact did not change.
+  // What that trades away is a fact that appears and disappears between cycles.
+  // Neither path is free: each call spends rate quota and moves the source's
+  // liveness timestamp.
+  rpc Submit(SubmitRequest) returns (SubmitResponse);
+}
+
+message SubmitRequest {
+  // The source's `instance`, riding OUTSIDE the fact. A source is
+  // origin+provider+instance, but `origin` and `provider` come from INSIDE
+  // snapshot_json — never duplicated here, so the two can never disagree.
+  // The gateway validates this field: non-empty, at most 512 UTF-8 bytes, no
+  // control characters, no leading or trailing whitespace. That rule is
+  // normative for the ecosystem and enforced identically by the collector's
+  // --check; a divergence between the two is a conformance bug, not a local
+  // policy.
+  string instance = 1;
+
+  // The snapshot as UTF-8 JSON, VERBATIM. Opaque on the wire: the gateway
+  // validates it and recomputes its record_hash, but NEVER re-serializes it —
+  // N HA gateways must persist one identical byte form of the same fact.
+  // `bytes`, not `string`, so the proto layer never renormalizes UTF-8; the seal
+  // (record_hash) lives in the snapshot's own `fingerprint` field.
+  bytes snapshot_json = 2;
+}
+
+message SubmitResponse {
+  // Only the two SUCCESSFUL outcomes live in the body. Every rejection is a gRPC
+  // status (see RejectReason and the mapping in README.md), so retry and
+  // observability middleware see it as an error, never a silent OK.
+  Outcome outcome = 1;
+
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    // The record changed; a new row was appended.
+    OUTCOME_STORED = 1;
+    // Same record_hash as the source's last — write-on-change kept the prior row.
+    OUTCOME_DUPLICATE = 2;
+  }
+}
+
+// Machine-readable reason for a FAILED Submit — never in a success body.
+//
+// HOW IT TRAVELS TODAY: as the prefix of the gRPC status message, followed by
+// ": " and human detail — e.g. "Oversize: snapshot is 20000000 bytes ...". The
+// typed SubmitError below is defined for the status details, but implementations
+// do not populate it yet, so a consumer must branch on the status code and this
+// prefix — not on the details, which are empty. When that changes it will be an
+// additive change: details start arriving, and the prefix stays.
+//
+// THE PREFIX IS NOT THE ENUM VALUE NAME. It is the value name with the
+// REJECT_REASON_ prefix removed and the remainder written in UpperCamelCase.
+// Do not derive it — these five literals ARE the contract:
+//
+//   REJECT_REASON_QUOTA_RATE        -> "QuotaRate"
+//   REJECT_REASON_QUOTA_CARDINALITY -> "QuotaCardinality"
+//   REJECT_REASON_OVERSIZE          -> "Oversize"
+//   REJECT_REASON_MALFORMED         -> "Malformed"
+//   REJECT_REASON_BAD_IDENTITY      -> "BadIdentity"
+//
+// REJECT_REASON_UNSPECIFIED has no prefix: it is never sent.
+//
+// A client branches on it:
+//   REJECT_REASON_QUOTA_RATE        → retry with jittered backoff (transient).
+//   REJECT_REASON_QUOTA_CARDINALITY → do NOT auto-retry; needs an admin limit
+//                                     bump.
+//   REJECT_REASON_OVERSIZE          → do NOT resend the same bytes: the refusal
+//                                     repeats until the limit is raised or the
+//                                     source is split by instance. A client
+//                                     that keeps snapshots may hold this one
+//                                     until then.
+//   REJECT_REASON_MALFORMED         → the client validated before sending, so
+//                                     this is its own bug: log and drop.
+//                                     Resending cures nothing — never keep it.
+//   REJECT_REASON_BAD_IDENTITY      → empty / over-long / control-byte provider
+//                                     or instance.
+enum RejectReason {
+  REJECT_REASON_UNSPECIFIED = 0;
+  REJECT_REASON_QUOTA_RATE = 1;
+  REJECT_REASON_QUOTA_CARDINALITY = 2;
+  REJECT_REASON_OVERSIZE = 3;
+  REJECT_REASON_MALFORMED = 4;
+  REJECT_REASON_BAD_IDENTITY = 5;
+}
+
+// The typed payload intended for the gRPC status details on a failed Submit, so
+// that a consumer eventually reads the reason from the contract instead of
+// parsing a string. DEFINED, NOT YET EMITTED: see the note on RejectReason —
+// today the reason rides as the status message's prefix. The shape is frozen
+// here so both ends can adopt it without a wire change.
+message SubmitError {
+  RejectReason reason = 1;
+  // Human text for the collector's local log — never trusted for logic.
+  string detail = 2;
+}

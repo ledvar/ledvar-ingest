@@ -1,0 +1,109 @@
+# CI for ledvar-ingest. Deliberately minimal on third-party actions: only the official
+# `actions/checkout` runs with repo credentials; the toolchain comes from rustup, cargo-audit is
+# installed with `cargo install`, and protoc comes from the distro — no marketplace action anywhere.
+# Building the crate needs no protoc (protox compiles the .proto in pure Rust); the `contract` job
+# below runs protoc anyway, for a different reason. See its comment.
+name: CI
+
+on:
+  # PR-gated: work lands on a topic branch and reaches `main` through a pull request, which runs this gate
+  # on the merge result. No push trigger, so the gate never runs twice for the same change.
+  pull_request:
+  workflow_call: # a future release/publish workflow can reuse this exact gate before it publishes on a tag.
+
+# The header above limits which third-party code runs with repo credentials; this limits what those
+# credentials can do. A gate only reads the tree — it never needs write access to anything.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked
+
+  # `rust-version` in Cargo.toml is a promise to users: the crate builds on that compiler. Nothing
+  # verified it — the gate above runs `stable`, which satisfies the promise by coincidence for as long
+  # as stable happens to be that version, and stops verifying anything the moment it moves. The MSRV is
+  # read from Cargo.toml rather than repeated here, so bumping the declaration moves the gate with it
+  # and the two can never drift apart.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the declared MSRV
+        run: |
+          MSRV=$(grep -m1 '^rust-version' Cargo.toml | cut -d'"' -f2)
+          echo "Declared MSRV: $MSRV"
+          rustup toolchain install "$MSRV" --profile minimal && rustup default "$MSRV"
+      - name: Test
+        # The whole suite, not only a build: compiling on the MSRV shows the crate builds there, and
+        # running the tests shows it behaves there. `cargo test` also builds every target a
+        # contributor on the MSRV needs, and runs the doc examples.
+        run: cargo test --locked
+
+  # This crate builds its stubs with protox, a pure-Rust reimplementation of the protobuf compiler —
+  # convenient for Rust consumers, but it means the reference compiler never sees the contract. The
+  # whole point of publishing a `.proto` is that an implementation in any language generates from it,
+  # and those implementers all run protoc. A construct protox accepts and protoc rejects would be
+  # invisible here and would surface only in a stranger's repository, against a file this project
+  # calls frozen. So the gate compiles the contract with protoc itself, warnings fatal, and throws the
+  # descriptor set away — the artifact is not the point, the acceptance is.
+  contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
+      - name: The reference compiler accepts the contract
+        run: |
+          protoc --version
+          protoc --fatal_warnings -I proto --descriptor_set_out=/dev/null proto/ingest.proto
+
+  # What reaches `main` depends on published crates and on nothing else. A dependency taken from a
+  # sibling directory, a git URL or a `[patch]` builds on the machine that has it and nowhere else —
+  # and a crate cannot be published with one. Cargo is asked where every dependency actually comes
+  # from, so this catches all three forms, in `Cargo.toml` and in `Cargo.lock` alike.
+  registry-only:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Every dependency comes from crates.io
+        env:
+          REGISTRY: registry+https://github.com/rust-lang/crates.io-index
+        run: |
+          offenders=$(cargo metadata --format-version 1 --locked | jq -r --arg reg "$REGISTRY" '
+            .workspace_members as $members
+            | .packages[]
+            | select(.id as $id | $members | index($id) | not)
+            | select(.source != $reg)
+            | "\(.name) \(.version) <- \(.source // "a local path")"')
+          if [ -n "$offenders" ]; then
+            printf '%s\n' "$offenders" | sed 's/^/::error::not from crates.io: /'
+            exit 1
+          fi
+          echo "Every dependency comes from crates.io."
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit
+        run: cargo audit
