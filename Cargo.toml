@@ -1,0 +1,28 @@
+[package]
+name = "ledvar-ingest"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "The Ledvar collector→gateway ingest wire contract: the gRPC Submit service and its messages. Transport, not protocol."
+license = "Apache-2.0"
+repository = "https://github.com/ledvar/ledvar-ingest"
+homepage = "https://ledvar.org"
+readme = "README.md"
+categories = ["network-programming", "api-bindings"]
+keywords = ["ledvar", "grpc", "tonic", "ingest", "wire"]
+
+[dependencies]
+# Only `codegen` — the client + server stubs are generic over the transport `T`, so the contract
+# crate needs no transport at all: it pulls in neither the hyper client (`channel`) nor the hyper
+# server + axum (`server`/`router`). Each consumer adds the half it uses — the collector `channel`
+# (client), the gateway `server` and `router`. This keeps a client-only binary free of the whole server stack.
+tonic = { version = "0.14.6", default-features = false, features = ["codegen"] }
+# tonic 0.14 split the prost codec into its own crate; the generated code references it at runtime.
+tonic-prost = "0.14.6"
+prost = "0.14.4"
+
+[build-dependencies]
+# protox compiles the .proto in pure Rust (no `protoc` system dependency); tonic-prost-build (the prost
+# codegen, split out of tonic-build in 0.14) turns the descriptor set into the client + server stubs.
+tonic-prost-build = "0.14.6"
+protox = "0.9.1"
